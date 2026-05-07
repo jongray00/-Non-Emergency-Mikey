@@ -1,0 +1,10 @@
+fastapi
+uvicorn[standard]
+# The [search] extra installs sentence-transformers + scikit-learn + nltk so
+# the native_vector_search skill (and the sw-search CLI used to build the
+# knowledge index) work out of the box. Adds ~500MB to the install footprint;
+# if that is too heavy for the Replit free tier, drop the extra and the agent
+# will boot fine without the knowledge base.
+signalwire-agents[search]
+pyyaml
+requests

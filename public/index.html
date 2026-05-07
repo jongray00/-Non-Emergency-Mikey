@@ -1,0 +1,757 @@
+<!doctype html>
+<!--
+  index.html
+
+  Emergency Mikey dashboard. Single-file by design; no build step.
+
+  Polling cadence:
+    /api/calls and /api/stats are refreshed every 5000ms.
+    We poll instead of using WebSockets because (a) Replit's free tier sleeps
+    idle Repls, so a long-lived socket is fragile, and (b) 5s latency is
+    perfectly fine for reviewing a non-emergency call queue.
+    Polling pauses while the Agent Configuration panel is open, since the
+    reviewer is reading the SWML, not watching new calls.
+
+  JS section starts at the comment "// === application script ===" near the
+  bottom of the file.
+
+  Agent Configuration panel:
+    Triggered by the header button "View Agent Configuration".
+    Slides in from the right.
+    Three tabs: Python Source, SWML (YAML), SWML (JSON). YAML is default.
+    Source comes from /api/agent/source, SWML from /api/agent/swml.
+    "Refresh" re-fetches /api/agent/swml so a reviewer can see the SDK
+    regenerates SWML on every request.
+-->
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Emergency Mikey</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/styles/atom-one-dark.min.css" />
+  <script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/python.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/yaml.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/languages/json.min.js"></script>
+  <style>
+    /* Public-safety styling: navy and slate base, red for emergency, amber for
+       service requests, green for handled. No playful accents. */
+    body { font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+    .badge { display: inline-block; padding: 0.125rem 0.5rem; border-radius: 9999px; font-size: 0.75rem; font-weight: 600; }
+    .badge-emergency { background: #fee2e2; color: #991b1b; }
+    .badge-service { background: #fef3c7; color: #92400e; }
+    .badge-info { background: #e2e8f0; color: #334155; }
+    .badge-answered { background: #dcfce7; color: #166534; }
+    .badge-escalated { background: #fee2e2; color: #991b1b; }
+    .badge-abandoned { background: #e5e7eb; color: #374151; }
+    .row-answered { border-left: 4px solid #16a34a; }
+    .row-escalated { border-left: 4px solid #dc2626; }
+    .row-abandoned { border-left: 4px solid #9ca3af; }
+    .row-flash { animation: flash 1.5s ease-out; }
+    @keyframes flash {
+      0% { background-color: #fef9c3; }
+      100% { background-color: transparent; }
+    }
+  </style>
+</head>
+<body class="bg-slate-100 text-slate-900">
+
+<!-- Header bar -->
+<header class="bg-slate-900 text-white shadow">
+  <div class="max-w-7xl mx-auto px-6 py-4 flex items-center justify-between">
+    <div>
+      <h1 class="text-xl font-semibold tracking-tight">Emergency Mikey</h1>
+      <p class="text-sm text-slate-300">Non-emergency call triage powered by SignalWire</p>
+    </div>
+    <div class="flex items-center gap-3">
+      <span id="last-updated" class="text-xs text-slate-300">Last updated --:--:--</span>
+      <a href="/knowledge" target="_blank" rel="noopener"
+         class="bg-slate-700 hover:bg-slate-600 text-white text-sm px-3 py-1.5 rounded">
+        View Knowledge Base
+      </a>
+      <button id="open-config"
+              class="bg-slate-700 hover:bg-slate-600 text-white text-sm px-3 py-1.5 rounded">
+        View Agent Configuration
+      </button>
+    </div>
+  </div>
+</header>
+
+<!-- SignalWire Connection card -->
+<section class="max-w-7xl mx-auto px-6 mt-6">
+  <div class="bg-white rounded shadow">
+    <button id="connection-toggle" class="w-full flex items-center justify-between p-4 text-left hover:bg-slate-50">
+      <div>
+        <h2 class="text-sm font-semibold text-slate-700">SignalWire Connection</h2>
+        <p class="text-xs text-slate-500 mt-0.5">URLs to paste into a new SignalWire SWML script.</p>
+      </div>
+      <span id="connection-chevron" class="text-slate-400 text-lg">&#9652;</span>
+    </button>
+    <div id="connection-body" class="px-4 pb-4">
+      <p id="connection-source" class="text-xs text-slate-500 mb-3"></p>
+
+      <label class="block text-xs font-semibold text-slate-600 uppercase mt-2">Agent webhook URL</label>
+      <p class="text-xs text-slate-500 mb-1">Paste this into SignalWire as a new SWML script's webhook URL. SignalWire fetches Mikey's SWML from here on every inbound call.</p>
+      <div class="flex gap-2 items-center">
+        <input id="conn-agent-url" readonly class="flex-1 font-mono text-sm bg-slate-50 border border-slate-200 rounded px-2 py-1.5" />
+        <button data-copy="conn-agent-url" class="copy-btn bg-slate-700 hover:bg-slate-600 text-white text-xs px-3 py-1.5 rounded">Copy</button>
+      </div>
+
+      <label class="block text-xs font-semibold text-slate-600 uppercase mt-3">Post-prompt URL</label>
+      <p class="text-xs text-slate-500 mb-1">Mikey posts the structured call summary here when each call ends. The dashboard reads from the same database.</p>
+      <div class="flex gap-2 items-center">
+        <input id="conn-postprompt-url" readonly class="flex-1 font-mono text-sm bg-slate-50 border border-slate-200 rounded px-2 py-1.5" />
+        <button data-copy="conn-postprompt-url" class="copy-btn bg-slate-700 hover:bg-slate-600 text-white text-xs px-3 py-1.5 rounded">Copy</button>
+      </div>
+
+      <p class="text-xs text-slate-500 mt-3">
+        Authentication is disabled on the agent endpoint for this reference POC, so SignalWire does not need any credentials. Place a real call to your provisioned number; the post-prompt webhook will populate this dashboard automatically.
+      </p>
+    </div>
+  </div>
+</section>
+
+<!-- Stats strip -->
+<section class="max-w-7xl mx-auto px-6 mt-6">
+  <div class="grid grid-cols-2 sm:grid-cols-5 gap-3">
+    <div class="bg-white rounded shadow p-4"><p class="text-xs text-slate-500 uppercase">Calls Today</p><p id="stat-today" class="text-2xl font-semibold mt-1">--</p></div>
+    <div class="bg-white rounded shadow p-4"><p class="text-xs text-slate-500 uppercase">Deflection Rate</p><p id="stat-deflection" class="text-2xl font-semibold mt-1">--%</p></div>
+    <div class="bg-white rounded shadow p-4"><p class="text-xs text-slate-500 uppercase">Escalation Rate</p><p id="stat-escalation" class="text-2xl font-semibold mt-1">--%</p></div>
+    <div class="bg-white rounded shadow p-4"><p class="text-xs text-slate-500 uppercase">Avg Duration</p><p id="stat-avg-duration" class="text-2xl font-semibold mt-1">--s</p></div>
+    <div class="bg-white rounded shadow p-4"><p class="text-xs text-slate-500 uppercase">Total Calls</p><p id="stat-total" class="text-2xl font-semibold mt-1">--</p></div>
+  </div>
+</section>
+
+<!-- Filters -->
+<section class="max-w-7xl mx-auto px-6 mt-6">
+  <div class="bg-white rounded shadow p-4 space-y-3">
+    <div class="flex flex-wrap gap-3 items-center">
+      <input id="filter-q" type="search" placeholder="Search call_sid, phone, intent, summary..."
+             class="flex-1 min-w-[12rem] border border-slate-300 rounded text-sm px-2 py-1.5" />
+      <label class="text-sm text-slate-600">Sort
+        <select id="filter-sort" class="ml-1 border-slate-300 rounded text-sm">
+          <option value="started_at">Start time</option>
+          <option value="duration_seconds">Duration</option>
+          <option value="avg_latency_ms">Avg latency</option>
+          <option value="p95_latency_ms">P95 latency</option>
+          <option value="avg_asr_confidence">ASR confidence</option>
+          <option value="turn_count">Turn count</option>
+          <option value="swaig_call_count">SWAIG calls</option>
+        </select>
+      </label>
+      <label class="text-sm text-slate-600">Order
+        <select id="filter-order" class="ml-1 border-slate-300 rounded text-sm">
+          <option value="desc">Desc</option>
+          <option value="asc">Asc</option>
+        </select>
+      </label>
+      <div class="ml-auto">
+        <button id="clear-data" class="bg-slate-100 hover:bg-red-100 hover:text-red-700 text-slate-700 text-sm px-3 py-1.5 rounded border border-slate-300">
+          Clear demo data
+        </button>
+      </div>
+    </div>
+    <div class="flex flex-wrap gap-3 items-center">
+      <label class="text-sm text-slate-600">Classification
+        <select id="filter-classification" class="ml-1 border-slate-300 rounded text-sm">
+          <option value="">All</option>
+          <option value="information_request">Information Request</option>
+          <option value="service_request">Service Request</option>
+          <option value="emergency">Emergency</option>
+        </select>
+      </label>
+      <label class="text-sm text-slate-600">Action
+        <select id="filter-action" class="ml-1 border-slate-300 rounded text-sm">
+          <option value="">All</option>
+          <option value="answered">Answered</option>
+          <option value="escalated">Escalated</option>
+          <option value="abandoned">Abandoned</option>
+        </select>
+      </label>
+      <label class="text-sm text-slate-600">Language
+        <select id="filter-language" class="ml-1 border-slate-300 rounded text-sm">
+          <option value="">All</option>
+          <option value="en-US">English</option>
+          <option value="es-US">Spanish</option>
+        </select>
+      </label>
+      <label class="text-sm text-slate-600">Perf
+        <select id="filter-perf" class="ml-1 border-slate-300 rounded text-sm">
+          <option value="">All</option>
+          <option value="Excellent">Excellent</option>
+          <option value="Good">Good</option>
+          <option value="Fair">Fair</option>
+          <option value="Needs Improvement">Needs Improvement</option>
+        </select>
+      </label>
+      <label class="text-sm text-slate-600">From
+        <input id="filter-date-from" type="date" class="ml-1 border-slate-300 rounded text-sm" />
+      </label>
+      <label class="text-sm text-slate-600">To
+        <input id="filter-date-to" type="date" class="ml-1 border-slate-300 rounded text-sm" />
+      </label>
+    </div>
+  </div>
+</section>
+
+<!-- Pagination footer -->
+<section class="max-w-7xl mx-auto px-6 mt-3">
+  <div id="pagination" class="flex items-center justify-between text-sm text-slate-600">
+    <span id="pagination-summary">--</span>
+    <div class="flex items-center gap-2">
+      <button id="page-prev" class="bg-white border border-slate-300 rounded px-3 py-1 disabled:opacity-40">Prev</button>
+      <span id="pagination-page" class="text-xs">Page 1</span>
+      <button id="page-next" class="bg-white border border-slate-300 rounded px-3 py-1 disabled:opacity-40">Next</button>
+    </div>
+  </div>
+</section>
+
+<!-- Calls list -->
+<section class="max-w-7xl mx-auto px-6 mt-6 mb-12">
+  <div id="calls-list" class="bg-white rounded shadow divide-y divide-slate-200">
+    <div class="p-6 text-center text-slate-500" id="empty-state">
+      Loading calls...
+    </div>
+  </div>
+</section>
+
+<!-- Agent Configuration panel (initially off-screen) -->
+<aside id="config-panel"
+       class="fixed top-0 right-0 h-full w-full max-w-3xl bg-slate-900 text-white shadow-2xl transform translate-x-full transition-transform duration-300 z-50">
+  <div class="flex items-center justify-between p-4 border-b border-slate-700">
+    <div>
+      <h2 class="text-lg font-semibold">Mikey's Configuration</h2>
+      <p class="text-xs text-slate-400 mt-1 max-w-xl">
+        The Python source is what the developer writes. The SWML is what the SignalWire Agents SDK generates and serves to SignalWire on every incoming call. Comparing the two shows what the SDK abstracts away.
+      </p>
+    </div>
+    <div class="flex items-center gap-2">
+      <button id="config-refresh" class="bg-slate-700 hover:bg-slate-600 text-sm px-3 py-1 rounded">Refresh</button>
+      <button id="config-close" class="text-slate-300 hover:text-white text-2xl leading-none px-2">&times;</button>
+    </div>
+  </div>
+  <div class="px-4 pt-3">
+    <div class="flex gap-2 text-sm">
+      <button data-tab="yaml" class="config-tab bg-slate-700 px-3 py-1 rounded-t">SWML (YAML)</button>
+      <button data-tab="json" class="config-tab bg-slate-800 px-3 py-1 rounded-t">SWML (JSON)</button>
+      <button data-tab="python" class="config-tab bg-slate-800 px-3 py-1 rounded-t">Python Source</button>
+      <button id="config-copy" class="ml-auto bg-slate-700 hover:bg-slate-600 px-3 py-1 rounded text-sm">Copy</button>
+    </div>
+  </div>
+  <div class="p-4 pt-0 h-[calc(100%-9rem)] overflow-auto">
+    <pre class="rounded text-sm leading-snug"><code id="config-code" class="hljs"></code></pre>
+  </div>
+</aside>
+
+<!-- === application script === -->
+<script>
+  // ---------- state ----------
+  const POLL_MS = 5000;
+  const PER_PAGE = 25;
+  let pollTimer = null;
+  let knownSids = new Set();
+  // Sids the user has expanded inline. Preserved across polling refreshes so
+  // the detail panel does not snap shut every 5 seconds.
+  const expandedSids = new Set();
+  // Cached detail payloads keyed by sid. Avoids re-fetching on each poll;
+  // we update the cache when the user clicks Refresh or re-expands.
+  const detailCache = new Map();
+  let queryState = {
+    page: 1,
+    per_page: PER_PAGE,
+    sort: 'started_at',
+    order: 'desc',
+    q: '',
+    classification: '',
+    action_taken: '',
+    language: '',
+    performance_rating: '',
+    date_from: '',
+    date_to: '',
+  };
+  let lastTotal = 0;
+  let configState = {
+    open: false,
+    activeTab: 'yaml',
+    sourcePython: '',
+    sourceSwml: { yaml: '', json: null, generated_at: '' },
+  };
+
+  // ---------- helpers ----------
+  function escapeHtml(s) {
+    return (s == null ? '' : String(s))
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+  function fmtTime(iso) {
+    if (!iso) return '--';
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return iso;
+    return d.toLocaleString();
+  }
+  function classificationBadge(c) {
+    const map = {
+      emergency: ['badge-emergency', 'Emergency'],
+      service_request: ['badge-service', 'Service Request'],
+      information_request: ['badge-info', 'Information Request'],
+    };
+    const [cls, label] = map[c] || ['badge-info', c || 'unknown'];
+    return `<span class="badge ${cls}">${escapeHtml(label)}</span>`;
+  }
+  function actionBadge(a) {
+    const map = {
+      answered: ['badge-answered', 'Answered'],
+      escalated: ['badge-escalated', 'Escalated'],
+      abandoned: ['badge-abandoned', 'Abandoned'],
+    };
+    const [cls, label] = map[a] || ['badge-abandoned', a || 'unknown'];
+    return `<span class="badge ${cls}">${escapeHtml(label)}</span>`;
+  }
+  function rowClass(action) {
+    if (action === 'escalated') return 'row-escalated';
+    if (action === 'answered') return 'row-answered';
+    return 'row-abandoned';
+  }
+  function langFlag(code) {
+    if (code === 'es-US') return 'ES';
+    if (code === 'en-US') return 'EN';
+    return code || '--';
+  }
+
+  // ---------- filter inputs ----------
+  function syncQueryFromInputs() {
+    queryState.q = document.getElementById('filter-q').value.trim();
+    queryState.classification = document.getElementById('filter-classification').value;
+    queryState.action_taken = document.getElementById('filter-action').value;
+    queryState.language = document.getElementById('filter-language').value;
+    queryState.performance_rating = document.getElementById('filter-perf').value;
+    queryState.date_from = document.getElementById('filter-date-from').value;
+    queryState.date_to = document.getElementById('filter-date-to').value;
+    queryState.sort = document.getElementById('filter-sort').value;
+    queryState.order = document.getElementById('filter-order').value;
+  }
+  function onFilterChange() {
+    syncQueryFromInputs();
+    queryState.page = 1; // any filter change resets pagination
+    refresh();
+  }
+  let qDebounce = null;
+  document.getElementById('filter-q').addEventListener('input', () => {
+    clearTimeout(qDebounce);
+    qDebounce = setTimeout(onFilterChange, 250);
+  });
+  ['filter-classification', 'filter-action', 'filter-language',
+   'filter-perf', 'filter-date-from', 'filter-date-to',
+   'filter-sort', 'filter-order'].forEach((id) => {
+    document.getElementById(id).addEventListener('change', onFilterChange);
+  });
+  document.getElementById('page-prev').addEventListener('click', () => {
+    if (queryState.page > 1) { queryState.page -= 1; refresh(); }
+  });
+  document.getElementById('page-next').addEventListener('click', () => {
+    const maxPage = Math.max(1, Math.ceil(lastTotal / queryState.per_page));
+    if (queryState.page < maxPage) { queryState.page += 1; refresh(); }
+  });
+
+  // ---------- main render ----------
+  function buildCallsQS() {
+    const qs = new URLSearchParams();
+    Object.entries(queryState).forEach(([k, v]) => {
+      if (v !== '' && v !== null && v !== undefined) qs.set(k, v);
+    });
+    return qs.toString();
+  }
+  async function refresh() {
+    if (configState.open) return; // pause polling while panel is open
+    try {
+      const [statsResp, callsResp] = await Promise.all([
+        fetch('/api/stats'),
+        fetch('/api/calls?' + buildCallsQS()),
+      ]);
+      const stats = await statsResp.json();
+      const callsBody = await callsResp.json();
+      lastTotal = callsBody.total ?? 0;
+      renderStats(stats);
+      renderCalls(callsBody.calls || []);
+      renderPagination(callsBody);
+      document.getElementById('last-updated').textContent =
+        'Last updated ' + new Date().toLocaleTimeString();
+    } catch (err) {
+      console.error('refresh failed', err);
+    }
+  }
+  function renderPagination(body) {
+    const total = body.total ?? 0;
+    const page = body.page ?? 1;
+    const perPage = body.per_page ?? PER_PAGE;
+    const start = total === 0 ? 0 : (page - 1) * perPage + 1;
+    const end = Math.min(total, page * perPage);
+    document.getElementById('pagination-summary').textContent =
+      total === 0 ? 'No results' : `Showing ${start}-${end} of ${total}`;
+    const maxPage = Math.max(1, Math.ceil(total / perPage));
+    document.getElementById('pagination-page').textContent = `Page ${page} of ${maxPage}`;
+    document.getElementById('page-prev').disabled = page <= 1;
+    document.getElementById('page-next').disabled = page >= maxPage;
+  }
+
+  function renderStats(s) {
+    document.getElementById('stat-today').textContent = s.calls_today ?? 0;
+    document.getElementById('stat-total').textContent = s.calls_total ?? 0;
+    document.getElementById('stat-deflection').textContent = (s.deflection_rate ?? 0) + '%';
+    document.getElementById('stat-escalation').textContent = (s.escalation_rate ?? 0) + '%';
+    document.getElementById('stat-avg-duration').textContent = (s.avg_duration_seconds ?? 0) + 's';
+  }
+
+  function renderCalls(calls) {
+    const container = document.getElementById('calls-list');
+    if (!calls.length) {
+      container.innerHTML = `
+        <div class="p-8 text-center text-slate-500">
+          <p class="text-base">No calls yet.</p>
+          <p class="text-sm mt-1">Place a call to your provisioned number, or run <code class="bg-slate-100 px-1 rounded">python scripts/seed.py</code> to load demo data.</p>
+        </div>`;
+      return;
+    }
+    container.innerHTML = '';
+    const newSids = new Set();
+    calls.forEach((c) => {
+      newSids.add(c.call_sid);
+      const isNew = !knownSids.has(c.call_sid) && knownSids.size > 0;
+      const wasExpanded = expandedSids.has(c.call_sid);
+      const row = document.createElement('div');
+      row.className = `p-4 ${rowClass(c.action_taken)} ${isNew ? 'row-flash' : ''} cursor-pointer hover:bg-slate-50`;
+      row.dataset.sid = c.call_sid;
+      const summarySnippet = (c.caller_intent || c.summary || '').slice(0, 80);
+      const perfBadge = c.performance_rating
+        ? `<span class="badge bg-slate-200 text-slate-700">${escapeHtml(c.performance_rating)}</span>`
+        : '';
+      row.innerHTML = `
+        <div class="flex items-center justify-between gap-4">
+          <div class="flex items-center gap-3 min-w-0 flex-1">
+            <span class="text-xs text-slate-500 w-40 shrink-0">${escapeHtml(fmtTime(c.started_at))}</span>
+            <span class="text-sm font-mono text-slate-700 w-32 shrink-0">${escapeHtml(c.from_number || 'unknown')}</span>
+            <span class="text-xs font-bold text-slate-500 w-8 shrink-0">${escapeHtml(langFlag(c.language))}</span>
+            ${classificationBadge(c.classification)}
+            ${actionBadge(c.action_taken)}
+            ${perfBadge}
+            <span class="text-xs text-slate-500 w-12 shrink-0">${(c.duration_seconds ?? 0)}s</span>
+            <span class="text-sm text-slate-600 truncate">${escapeHtml(summarySnippet)}</span>
+          </div>
+          <div class="flex items-center gap-2 shrink-0">
+            <button class="export-json-btn text-xs bg-slate-100 hover:bg-slate-200 text-slate-700 px-2 py-1 rounded border border-slate-300" type="button">Export JSON</button>
+            <span class="text-slate-400 text-xs">${wasExpanded ? 'click to collapse' : 'click to expand'}</span>
+          </div>
+        </div>
+        <div class="${wasExpanded ? '' : 'hidden'} mt-3 border-t border-slate-200 pt-3" data-detail></div>
+      `;
+      // Row click toggles expand. The Export JSON button stops propagation so
+      // it does not trigger an expand/collapse along with the download.
+      row.addEventListener('click', (evt) => {
+        if (evt.target.closest('.export-json-btn')) return;
+        toggleDetail(row, c.call_sid);
+      });
+      row.querySelector('.export-json-btn').addEventListener('click', (evt) => {
+        evt.stopPropagation();
+        exportCallJson(c.call_sid);
+      });
+      container.appendChild(row);
+      // If this row was already expanded before the poll-driven re-render,
+      // re-populate it from cache so the user does not see a flash of "Loading".
+      if (wasExpanded) {
+        const cached = detailCache.get(c.call_sid);
+        const detail = row.querySelector('[data-detail]');
+        if (cached) {
+          detail.innerHTML = renderDetailHtml(cached);
+        } else {
+          // Cache miss (first poll after restart): fetch and fill.
+          fetchAndFillDetail(detail, c.call_sid);
+        }
+      }
+    });
+    knownSids = newSids;
+  }
+
+  async function toggleDetail(row, sid) {
+    const panel = row.querySelector('[data-detail]');
+    const hint = row.querySelector('.text-slate-400.text-xs');
+    if (!panel.classList.contains('hidden')) {
+      panel.classList.add('hidden');
+      panel.innerHTML = '';
+      expandedSids.delete(sid);
+      if (hint) hint.textContent = 'click to expand';
+      return;
+    }
+    panel.classList.remove('hidden');
+    expandedSids.add(sid);
+    if (hint) hint.textContent = 'click to collapse';
+    await fetchAndFillDetail(panel, sid);
+  }
+
+  async function fetchAndFillDetail(panel, sid) {
+    panel.innerHTML = '<p class="text-sm text-slate-500">Loading...</p>';
+    try {
+      const resp = await fetch('/api/calls/' + encodeURIComponent(sid));
+      const c = await resp.json();
+      detailCache.set(sid, c);
+      panel.innerHTML = renderDetailHtml(c);
+    } catch (err) {
+      panel.innerHTML = '<p class="text-sm text-red-600">Failed to load call detail.</p>';
+    }
+  }
+
+  function renderDetailHtml(c) {
+    const transcript = c.full_transcript || [];
+    const facts = c.key_facts || [];
+    const audit = c.audit_log || [];
+    const swaig = c.swaig_log || [];
+
+    const transcriptHtml = transcript.length
+      ? transcript
+          .map((t) => `<div><span class="font-semibold text-slate-700">${escapeHtml(t.role || 'speaker')}:</span> <span class="text-slate-700">${escapeHtml(t.text || '')}</span></div>`)
+          .join('')
+      : '<p class="text-slate-400">No transcript captured.</p>';
+
+    const factsHtml = facts.length
+      ? facts.map((f) => `<li>${escapeHtml(f)}</li>`).join('')
+      : '<li class="text-slate-400">None recorded.</li>';
+
+    const auditHtml = audit
+      .map((a) => `<li><span class="text-xs text-slate-500">${escapeHtml(fmtTime(a.occurred_at))}</span> <span class="font-mono">${escapeHtml(a.event_type)}</span> <span class="text-slate-500">${escapeHtml(JSON.stringify(a.event_details || {}))}</span></li>`)
+      .join('');
+
+    // Quick metric pill row across the top: shows the metrics that come from
+    // the rich post_conversation extractor (turn count, latencies, ASR conf,
+    // SWAIG count, tokens). Hidden cleanly when the row is from a simple seed.
+    const metricPills = [
+      ['Turns', c.turn_count],
+      ['SWAIG', c.swaig_call_count],
+      ['Avg latency', c.avg_latency_ms != null ? c.avg_latency_ms + 'ms' : null],
+      ['P95 latency', c.p95_latency_ms != null ? c.p95_latency_ms + 'ms' : null],
+      ['ASR conf', c.avg_asr_confidence != null ? c.avg_asr_confidence : null],
+      ['Barge-ins', c.barge_in_count],
+      ['In tokens', c.total_input_tokens],
+      ['Out tokens', c.total_output_tokens],
+      ['Ended by', c.call_ended_by],
+    ].filter(([, v]) => v !== null && v !== undefined && v !== '');
+    const pillsHtml = metricPills.length
+      ? `<div class="flex flex-wrap gap-2 mb-3">${metricPills
+          .map(([k, v]) => `<span class="text-xs bg-slate-100 text-slate-700 rounded px-2 py-1"><span class="text-slate-500">${escapeHtml(k)}:</span> <span class="font-mono">${escapeHtml(String(v))}</span></span>`)
+          .join('')}</div>`
+      : '';
+
+    const swaigHtml = swaig.length
+      ? swaig.map((entry) => renderSwaigEntry(entry)).join('')
+      : '<p class="text-slate-400 text-sm">No tool calls.</p>';
+
+    return `
+      ${pillsHtml}
+      <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <div>
+          <h3 class="text-sm font-semibold text-slate-700 mb-1">Transcript</h3>
+          <div class="bg-slate-50 rounded p-3 text-sm space-y-1 max-h-72 overflow-auto">${transcriptHtml}</div>
+          ${c.recording_url ? `<audio controls class="mt-2 w-full" src="${escapeHtml(c.recording_url)}"></audio>` : ''}
+        </div>
+        <div>
+          <h3 class="text-sm font-semibold text-slate-700 mb-1">Key facts</h3>
+          <ul class="list-disc pl-5 text-sm text-slate-700 space-y-0.5">${factsHtml}</ul>
+          <h3 class="text-sm font-semibold text-slate-700 mt-3 mb-1">SWAIG calls (${swaig.length})</h3>
+          <div class="space-y-2 max-h-72 overflow-auto">${swaigHtml}</div>
+          <h3 class="text-sm font-semibold text-slate-700 mt-3 mb-1">Audit timeline</h3>
+          <ol class="text-sm text-slate-700 space-y-1">${auditHtml}</ol>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderSwaigEntry(entry) {
+    let argDisplay = '';
+    const rawArg = entry.command_arg;
+    if (rawArg) {
+      try {
+        argDisplay = JSON.stringify(typeof rawArg === 'string' ? JSON.parse(rawArg) : rawArg, null, 2);
+      } catch (_) {
+        argDisplay = String(rawArg);
+      }
+    }
+    const ts = entry.epoch_time
+      ? new Date(entry.epoch_time * 1000).toLocaleTimeString()
+      : '';
+    return `
+      <div class="bg-slate-50 rounded p-2 border border-slate-200">
+        <div class="flex items-center justify-between gap-2">
+          <span class="font-mono text-xs font-semibold text-slate-700">${escapeHtml(entry.command_name || 'tool')}</span>
+          <span class="text-xs text-slate-500">${escapeHtml(ts)}</span>
+        </div>
+        ${argDisplay ? `<pre class="text-xs text-slate-700 mt-1 whitespace-pre-wrap break-words">${escapeHtml(argDisplay)}</pre>` : ''}
+      </div>
+    `;
+  }
+
+  // Trigger a JSON file download for the full call record.
+  async function exportCallJson(sid) {
+    try {
+      let data = detailCache.get(sid);
+      if (!data) {
+        const resp = await fetch('/api/calls/' + encodeURIComponent(sid));
+        data = await resp.json();
+        detailCache.set(sid, data);
+      }
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `call-${sid}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      console.error('export failed', err);
+    }
+  }
+
+  // ---------- Agent Configuration panel ----------
+  const panel = document.getElementById('config-panel');
+  const codeEl = document.getElementById('config-code');
+
+  document.getElementById('open-config').addEventListener('click', openConfig);
+  document.getElementById('config-close').addEventListener('click', closeConfig);
+  document.getElementById('config-refresh').addEventListener('click', loadSwml);
+  document.getElementById('config-copy').addEventListener('click', copyConfig);
+  document.querySelectorAll('.config-tab').forEach((btn) => {
+    btn.addEventListener('click', () => switchTab(btn.dataset.tab));
+  });
+
+  async function openConfig() {
+    configState.open = true;
+    panel.classList.remove('translate-x-full');
+    if (!configState.sourcePython) await loadPython();
+    if (!configState.sourceSwml.yaml) await loadSwml();
+    renderConfig();
+  }
+  function closeConfig() {
+    configState.open = false;
+    panel.classList.add('translate-x-full');
+    refresh(); // resume immediately so user does not wait 5s
+  }
+  async function loadPython() {
+    const resp = await fetch('/api/agent/source');
+    configState.sourcePython = await resp.text();
+  }
+  async function loadSwml() {
+    const resp = await fetch('/api/agent/swml');
+    configState.sourceSwml = await resp.json();
+    renderConfig();
+  }
+  function switchTab(tab) {
+    configState.activeTab = tab;
+    document.querySelectorAll('.config-tab').forEach((b) => {
+      b.classList.toggle('bg-slate-700', b.dataset.tab === tab);
+      b.classList.toggle('bg-slate-800', b.dataset.tab !== tab);
+    });
+    renderConfig();
+  }
+  function renderConfig() {
+    let body = '';
+    let lang = 'plaintext';
+    if (configState.activeTab === 'python') {
+      body = configState.sourcePython;
+      lang = 'python';
+    } else if (configState.activeTab === 'yaml') {
+      body = configState.sourceSwml.yaml || '';
+      lang = 'yaml';
+    } else {
+      body = JSON.stringify(configState.sourceSwml.json || {}, null, 2);
+      lang = 'json';
+    }
+    codeEl.className = 'hljs language-' + lang;
+    codeEl.textContent = body;
+    if (window.hljs) window.hljs.highlightElement(codeEl);
+  }
+  function copyConfig() {
+    navigator.clipboard.writeText(codeEl.textContent || '').catch(() => {});
+  }
+
+  // ---------- SignalWire Connection panel ----------
+  let connectionLoaded = false;
+  document.getElementById('connection-toggle').addEventListener('click', toggleConnection);
+  document.querySelectorAll('.copy-btn').forEach((btn) => {
+    btn.addEventListener('click', () => copyInputValue(btn.dataset.copy, btn));
+  });
+
+  async function toggleConnection() {
+    const body = document.getElementById('connection-body');
+    const chevron = document.getElementById('connection-chevron');
+    const opening = body.classList.contains('hidden');
+    body.classList.toggle('hidden');
+    chevron.innerHTML = opening ? '&#9652;' : '&#9662;';
+    if (opening && !connectionLoaded) await loadConnection();
+  }
+  async function loadConnection() {
+    try {
+      const resp = await fetch('/api/agent/connection');
+      const c = await resp.json();
+      document.getElementById('conn-agent-url').value = c.agent_url || '';
+      document.getElementById('conn-postprompt-url').value = c.post_prompt_url || '';
+      document.getElementById('connection-source').textContent =
+        'Base URL ' + (c.base_url || '') + ' (' + (c.base_url_source || '') + ')';
+      connectionLoaded = true;
+    } catch (err) {
+      console.error('connection fetch failed', err);
+    }
+  }
+  function copyInputValue(id, btn) {
+    const input = document.getElementById(id);
+    if (!input || !input.value) return;
+    navigator.clipboard.writeText(input.value).then(() => {
+      const original = btn.textContent;
+      btn.textContent = 'Copied';
+      setTimeout(() => { btn.textContent = original; }, 1200);
+    }).catch(() => {});
+  }
+
+  // ---------- Clear demo data (two-click confirm) ----------
+  let clearArmed = false;
+  let clearTimer = null;
+  const clearBtn = document.getElementById('clear-data');
+  clearBtn.addEventListener('click', onClear);
+
+  async function onClear() {
+    if (!clearArmed) {
+      clearArmed = true;
+      clearBtn.textContent = 'Click again to confirm';
+      clearBtn.classList.add('bg-red-600', 'text-white', 'hover:bg-red-700');
+      clearBtn.classList.remove('bg-slate-100', 'text-slate-700', 'hover:bg-red-100', 'hover:text-red-700');
+      clearTimer = setTimeout(resetClear, 4000);
+      return;
+    }
+    clearTimeout(clearTimer);
+    try {
+      const resp = await fetch('/api/calls/clear', { method: 'POST' });
+      const body = await resp.json();
+      console.log('cleared', body);
+      knownSids = new Set(); // suppress flash animation on reseed
+      await refresh();
+    } catch (err) {
+      console.error('clear failed', err);
+    }
+    resetClear();
+  }
+  function resetClear() {
+    clearArmed = false;
+    clearBtn.textContent = 'Clear demo data';
+    clearBtn.classList.remove('bg-red-600', 'text-white', 'hover:bg-red-700');
+    clearBtn.classList.add('bg-slate-100', 'text-slate-700', 'hover:bg-red-100', 'hover:text-red-700');
+  }
+
+  // ---------- boot ----------
+  refresh();
+  loadConnection();              // panel starts expanded, fetch values immediately
+  pollTimer = setInterval(refresh, POLL_MS);
+</script>
+</body>
+</html>

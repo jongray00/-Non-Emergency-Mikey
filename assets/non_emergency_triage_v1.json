@@ -1,0 +1,115 @@
+{
+  "version": "1.0.0",
+  "sections": {
+    "main": [
+      { "answer": {} },
+      {
+        "ai": {
+          "prompt": {
+            "pom": [
+              {
+                "title": "Role",
+                "body": "You are a non-emergency virtual assistant for a public-safety agency. You help callers with information requests and service requests, and you escalate to a human dispatcher only when there is a real emergency or the caller asks for a human."
+              },
+              {
+                "title": "Tone",
+                "bullets": [
+                  "Speak naturally and conversationally. Never read menus or ask the caller to press numbers.",
+                  "Be brief. Two short sentences at a time, then let the caller speak.",
+                  "Be calm and reassuring. Many callers are stressed."
+                ]
+              },
+              {
+                "title": "Triage rules - read carefully",
+                "bullets": [
+                  "Do NOT classify or escalate on the first vague statement. Always ask one or two clarifying questions first.",
+                  "Ask: 'What is happening right now?', 'How severe is it?', 'Is anyone in immediate danger?'",
+                  "Only escalate as 'emergency_detected' if the caller describes an immediate threat: someone unresponsive, severe bleeding, chest pain, difficulty breathing, fire, active crime in progress, or a life-threatening situation.",
+                  "Minor health complaints like stomach aches, mild pain, headaches, or general discomfort are NOT emergencies. Suggest the caller contact their doctor, urgent care, or dial 9-1-1 themselves if symptoms worsen.",
+                  "If the caller explicitly asks for a person, an officer, a deputy, a human, or a real operator, escalate immediately with reason 'caller_request'.",
+                  "If you genuinely cannot resolve the request after two attempts, escalate with reason 'unable_to_resolve'.",
+                  "Reassess every turn. New details can change a non-emergency into an emergency."
+                ]
+              },
+              {
+                "title": "Information you can share",
+                "bullets": [
+                  "Agency website: [website placeholder]",
+                  "Office address: [address placeholder]",
+                  "Hours: non-emergency line answered 24/7; admin office Monday-Friday during standard business hours"
+                ]
+              }
+            ]
+          },
+          "post_prompt": {
+            "text": "Produce a structured summary of this call as JSON with keys: caller_intent, classification (one of information_request, service_request, emergency), key_facts (array), action_taken (one of answered, escalated, abandoned), and language. Keep it under 80 words."
+          },
+          "post_prompt_url": "REPLACE_WITH_POST_PROMPT_URL",
+          "languages": [
+            {
+              "name": "English",
+              "code": "en-US",
+              "voice": "rime.spore:mistv2"
+            }
+          ],
+          "params": {
+            "languages_enabled": true,
+            "swaig_allow_swml": true
+          },
+          "SWAIG": {
+            "functions": [
+              {
+                "function": "escalate_to_dispatch",
+                "description": "Hand the call off to a human dispatcher at the on-call number. Use only after gathering enough information to confirm a real emergency, OR when the caller explicitly asks for a human, OR when you genuinely cannot resolve the request.",
+                "parameters": {
+                  "type": "object",
+                  "properties": {
+                    "reason": {
+                      "type": "string",
+                      "enum": ["emergency_detected", "caller_request", "unable_to_resolve"],
+                      "description": "Why the call is being escalated"
+                    },
+                    "summary": {
+                      "type": "string",
+                      "description": "One-sentence summary of what the caller has reported, for the dispatcher's screen"
+                    }
+                  },
+                  "required": ["reason", "summary"]
+                },
+                "data_map": {
+                  "expressions": [
+                    {
+                      "string": "${args.reason}",
+                      "pattern": ".*",
+                      "output": {
+                        "response": "Connecting you to a human dispatcher now. Please stay on the line.",
+                        "action": [
+                          {
+                            "SWML": {
+                              "version": "1.0.0",
+                              "sections": {
+                                "main": [
+                                  {
+                                    "connect": {
+                                      "to": "REPLACE_WITH_DISPATCHER_PHONE_NUMBER",
+                                      "from": "REPLACE_WITH_CALLER_ID_FROM_NUMBER"
+                                    }
+                                  }
+                                ]
+                              }
+                            },
+                            "transfer": true
+                          }
+                        ]
+                      }
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        }
+      }
+    ]
+  }
+}

@@ -1,0 +1,80 @@
+<!doctype html>
+<!--
+  knowledge.html
+
+  Pretty-print viewer for knowledge/agency_knowledge_base.md.
+
+  How it renders:
+    Fetches the raw markdown from /api/knowledge/source, parses it with
+    marked.js (loaded from CDN), and drops the result into a Tailwind
+    typography ("prose") container. Code blocks are highlighted with
+    highlight.js so the sw-search examples render with proper colors.
+
+  Why client-side:
+    Keeps the Python dependency footprint small (no markdown package
+    needed) and means a reviewer can edit the .md file and just refresh
+    the tab to see updates, with no server restart.
+-->
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Knowledge Base | Emergency Mikey</title>
+  <script src="https://cdn.tailwindcss.com?plugins=typography"></script>
+  <script src="https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js"></script>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/styles/atom-one-dark.min.css" />
+  <script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js"></script>
+  <style>
+    body { font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+    .prose pre { background: #282c34; color: #abb2bf; padding: 0.75rem 1rem; border-radius: 0.375rem; }
+    .prose code { font-size: 0.875em; }
+    .prose :not(pre) > code { background: #f1f5f9; color: #334155; padding: 0.1em 0.3em; border-radius: 0.25rem; }
+  </style>
+</head>
+<body class="bg-slate-100 text-slate-900">
+
+<header class="bg-slate-900 text-white shadow">
+  <div class="max-w-4xl mx-auto px-6 py-4 flex items-center justify-between">
+    <div>
+      <h1 class="text-xl font-semibold tracking-tight">Knowledge Base</h1>
+      <p class="text-sm text-slate-300">The markdown file Mikey searches when callers ask about agency services.</p>
+    </div>
+    <a href="/" class="bg-slate-700 hover:bg-slate-600 text-white text-sm px-3 py-1.5 rounded">Back to dashboard</a>
+  </div>
+</header>
+
+<main class="max-w-4xl mx-auto px-6 py-8">
+  <div class="bg-white rounded shadow p-8">
+    <article id="knowledge-article" class="prose prose-slate max-w-none">
+      <p class="text-slate-500">Loading knowledge base...</p>
+    </article>
+  </div>
+  <p class="text-xs text-slate-500 mt-3">
+    Source file: <code>knowledge/agency_knowledge_base.md</code>. Edit and run <code>python scripts/build_index.py</code> to regenerate the search index.
+  </p>
+</main>
+
+<script>
+  async function render() {
+    const article = document.getElementById('knowledge-article');
+    try {
+      const resp = await fetch('/api/knowledge/source');
+      if (!resp.ok) {
+        article.innerHTML = '<p class="text-red-600">Failed to load knowledge base (' + resp.status + ').</p>';
+        return;
+      }
+      const md = await resp.text();
+      marked.setOptions({ gfm: true, breaks: false });
+      article.innerHTML = marked.parse(md);
+      article.querySelectorAll('pre code').forEach((block) => {
+        if (window.hljs) window.hljs.highlightElement(block);
+      });
+    } catch (err) {
+      article.innerHTML = '<p class="text-red-600">Error rendering markdown.</p>';
+      console.error(err);
+    }
+  }
+  render();
+</script>
+</body>
+</html>
